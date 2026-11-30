@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 STACK="${STACK:-redeban-gobierno-ia}"
 REGION="${REGION:-us-east-1}"
 ADMIN_USER="${ADMIN_USER:-admin.coe}"
-ALLOWED_ORIGIN="${ALLOWED_ORIGIN:-*}"
+ALLOWED_ORIGIN="${ALLOWED_ORIGIN:-}"   # vacio = CORS solo para el CloudFront del stack
 : "${SENDER_EMAIL:?Define SENDER_EMAIL (remitente)}"
 : "${RECIPIENT_EMAIL:?Define RECIPIENT_EMAIL (destinatario del CoE)}"
 
@@ -42,7 +42,7 @@ sam build --template infra/template.yaml
 sam deploy --stack-name "$STACK" --region "$REGION" \
   --capabilities CAPABILITY_IAM --resolve-s3 \
   --no-confirm-changeset --no-fail-on-empty-changeset \
-  --parameter-overrides "RecipientEmail=$RECIPIENT_EMAIL SenderEmail=$SENDER_EMAIL AllowedOrigin=$ALLOWED_ORIGIN"
+  --parameter-overrides "RecipientEmail=$RECIPIENT_EMAIL SenderEmail=$SENDER_EMAIL${ALLOWED_ORIGIN:+ AllowedOrigin=$ALLOWED_ORIGIN}"
 
 API_URL=$(out ApiBaseUrl); POOL_ID=$(out UserPoolId); CLIENT_ID=$(out UserPoolClientId)
 CF_URL=$(out CloudFrontUrl)
@@ -53,7 +53,10 @@ if [ -n "${ADMIN_PASSWORD:-}" ]; then
     --message-action SUPPRESS --region "$REGION" >/dev/null 2>&1 || echo "(el usuario ya existe)"
   if aws cognito-idp admin-set-user-password --user-pool-id "$POOL_ID" --username "$ADMIN_USER" \
        --password "$ADMIN_PASSWORD" --permanent --region "$REGION"; then
-    echo "Admin listo: $ADMIN_USER"
+    # Sin grupo Admin el usuario seria "Usuario": no veria el panel y la API respondería 403.
+    aws cognito-idp admin-add-user-to-group --user-pool-id "$POOL_ID" --username "$ADMIN_USER" \
+      --group-name Admin --region "$REGION"
+    echo "Admin listo: $ADMIN_USER (grupo Admin)"
   else
     echo "AVISO: no se pudo fijar la contrasena del admin (requiere 12+ caracteres con mayuscula, minuscula, numero y simbolo)."
     echo "       Puedes fijarla despues con admin-set-user-password."
@@ -69,6 +72,3 @@ echo "ClientId:   $CLIENT_ID"
 echo "Portal:     $CF_URL"
 echo
 echo "Siguiente paso: en el repo del frontend ejecuta 'bash publish-frontend.sh' (STACK=$STACK)."
-if [ "$ALLOWED_ORIGIN" = "*" ]; then
-  echo "Recomendado: restringir CORS ->  ALLOWED_ORIGIN=$CF_URL bash deploy-cloudshell.sh"
-fi

@@ -4,16 +4,21 @@
   "description": "Funciones Lambda del Portal de Gobierno de IA de Redeban (solicitudes, FAQs, catalogo).",
   "private": true,
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "dev": "node local/server.js"
   },
   "dependencies": {
-    "xlsx": "0.18.5"
+    "xlsx": "file:vendor/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
+    "@aws-sdk/client-cognito-identity-provider": "^3.600.0",
     "@aws-sdk/client-dynamodb": "^3.600.0",
-    "@aws-sdk/lib-dynamodb": "^3.600.0",
     "@aws-sdk/client-s3": "^3.600.0",
-    "@aws-sdk/s3-request-presigner": "^3.600.0",
-    "@aws-sdk/client-ses": "^3.600.0"
+    "@aws-sdk/client-ses": "^3.600.0",
+    "@aws-sdk/lib-dynamodb": "^3.600.0",
+    "@aws-sdk/s3-request-presigner": "^3.600.0"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

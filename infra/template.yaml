@@ -13,30 +13,40 @@ Parameters:
     Description: Identidad SES verificada que envia los correos.
   AllowedOrigin:
     Type: String
-    Default: "*"
-    Description: Origen permitido para CORS (en produccion, usar el dominio de CloudFront).
+    Default: ""
+    Description: >
+      Origen permitido para CORS. Vacio = el dominio de CloudFront del propio stack
+      (recomendado). Usar "*" solo para pruebas.
+
+Conditions:
+  HasCustomOrigin: !Not [!Equals [!Ref AllowedOrigin, ""]]
 
 Globals:
   Function:
-    Runtime: nodejs20.x
+    Runtime: nodejs24.x
     Timeout: 20
     MemorySize: 256
     Architectures: [arm64]
     CodeUri: ../
     Environment:
       Variables:
-        ALLOWED_ORIGIN: !Ref AllowedOrigin
+        # Toda la configuracion de las Lambdas se inyecta aqui; no existe ningun .env.
+        ALLOWED_ORIGIN: !If [HasCustomOrigin, !Ref AllowedOrigin, !Sub "https://${WebDistribution.DomainName}"]
 
 Resources:
 
   # ---------------------------------------------------------------------------
   # DynamoDB
   # ---------------------------------------------------------------------------
+  # Tablas con DeletionPolicy Retain: si alguien borra el stack, los datos NO se pierden.
   SubmissionsTable:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       TableName: redeban-form-submissions
       BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
       AttributeDefinitions:
         - { AttributeName: submissionId, AttributeType: S }
         - { AttributeName: type, AttributeType: S }
@@ -53,9 +63,25 @@ Resources:
 
   FaqsTable:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       TableName: redeban-faqs
       BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: id, KeyType: HASH }
+      SSESpecification: { SSEEnabled: true }
+  NewsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: redeban-news
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
       AttributeDefinitions:
         - { AttributeName: id, AttributeType: S }
       KeySchema:
@@ -67,6 +93,8 @@ Resources:
   # ---------------------------------------------------------------------------
   SubmissionsBucket:
     Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       BucketName: !Sub "redeban-submissions-${AWS::AccountId}"
       BucketEncryption:
@@ -108,9 +136,19 @@ Resources:
     Type: AWS::Cognito::UserPool
     Properties:
       UserPoolName: redeban-ia-admins
-      AdminCreateUserConfig: { AllowAdminCreateUserOnly: true }
+      # Protege contra borrado accidental del pool (y de todos sus usuarios).
+      DeletionProtection: ACTIVE
+      UsernameConfiguration: { CaseSensitive: false }
+      AutoVerifiedAttributes: [email]
+      # Solo administradores crean usuarios (desde el panel). Cognito envia la clave temporal por correo.
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+        InviteMessageTemplate:
+          EmailSubject: Acceso al Portal de Gobierno de IA de Redeban
+          EmailMessage: !Sub "Se creó su acceso al panel de administración: https://${WebDistribution.DomainName}/login . Usuario: {username} . Clave temporal: {####} . Deberá cambiarla en su primer ingreso."
       Policies:
         PasswordPolicy:
+          TemporaryPasswordValidityDays: 3
           MinimumLength: 12
           RequireNumbers: true
           RequireSymbols: true
@@ -122,23 +160,20 @@ Resources:
     Properties:
       ClientName: redeban-ia-admin-spa
       UserPoolId: !Ref AdminUserPool
-      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      # Solo SRP: la contrasena nunca viaja en claro hacia Cognito.
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
       GenerateSecret: false
+      # No revela si un usuario existe o no.
+      PreventUserExistenceErrors: ENABLED
+      TokenValidityUnits: { AccessToken: hours, IdToken: hours, RefreshToken: hours }
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 12
 
-  # Grupos (roles). Un usuario sin grupo se trata como "Usuario" en el frontend.
+  # El User Pool es solo para administradores del CoE: un unico grupo (Admin). El portal es publico.
   AdminGroup:
     Type: AWS::Cognito::UserPoolGroup
     Properties: { GroupName: Admin, Description: Acceso total, UserPoolId: !Ref AdminUserPool }
-  ComiteTecnicoGroup:
-    Type: AWS::Cognito::UserPoolGroup
-    Properties: { GroupName: ComiteTecnico, Description: Inicio / formularios / noticias, UserPoolId: !Ref AdminUserPool }
-  CoeGroup:
-    Type: AWS::Cognito::UserPoolGroup
-    Properties: { GroupName: COE, Description: Inicio / formularios / noticias, UserPoolId: !Ref AdminUserPool }
-  UsuarioGroup:
-    Type: AWS::Cognito::UserPoolGroup
-    Properties: { GroupName: Usuario, Description: Inicio / formularios / noticias, UserPoolId: !Ref AdminUserPool }
-
   # ---------------------------------------------------------------------------
   # API Gateway (REST) con autorizador Cognito
   # ---------------------------------------------------------------------------
@@ -147,8 +182,13 @@ Resources:
     Properties:
       Name: redeban-gobierno-ia-api
       StageName: prod
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          ThrottlingRateLimit: 25
+          ThrottlingBurstLimit: 50
       Cors:
-        AllowOrigin: !Sub "'${AllowedOrigin}'"
+        AllowOrigin: !Join ["", ["'", !If [HasCustomOrigin, !Ref AllowedOrigin, !Sub "https://${WebDistribution.DomainName}"], "'"]]
         AllowHeaders: "'Content-Type,Authorization'"
         AllowMethods: "'GET,POST,PUT,PATCH,DELETE,OPTIONS'"
       Auth:
@@ -367,6 +407,176 @@ Resources:
             Auth: { Authorizer: CognitoAuth }
 
   # ---------------------------------------------------------------------------
+  # Lambdas: Usuarios administradores (solo grupo Admin; permisos IAM minimos por funcion)
+  # ---------------------------------------------------------------------------
+  UsersListFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: redeban-users-list
+      Handler: users/handler.list
+      Environment:
+        Variables: { USER_POOL_ID: !Ref AdminUserPool }
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [cognito-idp:ListUsers]
+              Resource: !GetAtt AdminUserPool.Arn
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            RestApiId: !Ref RedebanApi
+            Path: /admin/users
+            Method: get
+            Auth: { Authorizer: CognitoAuth }
+  UsersCreateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: redeban-users-create
+      Handler: users/handler.create
+      Environment:
+        Variables: { USER_POOL_ID: !Ref AdminUserPool }
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [cognito-idp:AdminCreateUser, cognito-idp:AdminAddUserToGroup, cognito-idp:AdminDeleteUser]
+              Resource: !GetAtt AdminUserPool.Arn
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            RestApiId: !Ref RedebanApi
+            Path: /admin/users
+            Method: post
+            Auth: { Authorizer: CognitoAuth }
+  UsersDeleteFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: redeban-users-delete
+      Handler: users/handler.remove
+      Environment:
+        Variables: { USER_POOL_ID: !Ref AdminUserPool }
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [cognito-idp:AdminGetUser, cognito-idp:ListUsers, cognito-idp:AdminDeleteUser]
+              Resource: !GetAtt AdminUserPool.Arn
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            RestApiId: !Ref RedebanApi
+            Path: /admin/users/{username}
+            Method: delete
+            Auth: { Authorizer: CognitoAuth }
+  UsersStatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: redeban-users-status
+      Handler: users/handler.setStatus
+      Environment:
+        Variables: { USER_POOL_ID: !Ref AdminUserPool }
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [cognito-idp:AdminGetUser, cognito-idp:ListUsers, cognito-idp:AdminDisableUser, cognito-idp:AdminEnableUser, cognito-idp:AdminUserGlobalSignOut]
+              Resource: !GetAtt AdminUserPool.Arn
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            RestApiId: !Ref RedebanApi
+            Path: /admin/users/{username}/status
+            Method: put
+            Auth: { Authorizer: CognitoAuth }
+  UsersResendFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: redeban-users-resend
+      Handler: users/handler.resend
+      Environment:
+        Variables: { USER_POOL_ID: !Ref AdminUserPool }
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [cognito-idp:AdminGetUser, cognito-idp:AdminCreateUser]
+              Resource: !GetAtt AdminUserPool.Arn
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            RestApiId: !Ref RedebanApi
+            Path: /admin/users/{username}/resend
+            Method: post
+            Auth: { Authorizer: CognitoAuth }
+  # ---------------------------------------------------------------------------
+  # Lambdas: Noticias (lectura publica + CRUD admin)
+  # ---------------------------------------------------------------------------
+  NewsListFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: redeban-news-list
+      Handler: news/handler.list
+      Environment:
+        Variables: { DYNAMODB_NEWS_TABLE: !Ref NewsTable }
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref NewsTable }
+      Events:
+        Get:
+          Type: Api
+          Properties: { RestApiId: !Ref RedebanApi, Path: /news, Method: get }
+  NewsCreateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: redeban-news-create
+      Handler: news/handler.create
+      Environment:
+        Variables: { DYNAMODB_NEWS_TABLE: !Ref NewsTable }
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref NewsTable }
+      Events:
+        Post:
+          Type: Api
+          Properties:
+            RestApiId: !Ref RedebanApi
+            Path: /admin/news
+            Method: post
+            Auth: { Authorizer: CognitoAuth }
+  NewsUpdateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: redeban-news-update
+      Handler: news/handler.update
+      Environment:
+        Variables: { DYNAMODB_NEWS_TABLE: !Ref NewsTable }
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref NewsTable }
+      Events:
+        Put:
+          Type: Api
+          Properties:
+            RestApiId: !Ref RedebanApi
+            Path: /admin/news/{id}
+            Method: put
+            Auth: { Authorizer: CognitoAuth }
+  NewsDeleteFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: redeban-news-delete
+      Handler: news/handler.remove
+      Environment:
+        Variables: { DYNAMODB_NEWS_TABLE: !Ref NewsTable }
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref NewsTable }
+      Events:
+        Delete:
+          Type: Api
+          Properties:
+            RestApiId: !Ref RedebanApi
+            Path: /admin/news/{id}
+            Method: delete
+            Auth: { Authorizer: CognitoAuth }
+  # ---------------------------------------------------------------------------
   # Lambda: procesamiento del catalogo de agentes (Excel subido a S3 -> JSON)
   # ---------------------------------------------------------------------------
   CatalogProcessorFunction:
@@ -461,6 +671,8 @@ Resources:
           Compress: true
           # Managed-CachingOptimized
           CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          # Managed-SecurityHeadersPolicy
+          ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03
         # SPA fallback: rutas del router devuelven index.html
         CustomErrorResponses:
           - { ErrorCode: 403, ResponseCode: 200, ResponsePagePath: /index.html, ErrorCachingMinTTL: 10 }
@@ -469,13 +681,13 @@ Resources:
 # -----------------------------------------------------------------------------
 Outputs:
   ApiBaseUrl:
-    Description: URL base del API Gateway (usar en VITE_API_BASE_URL)
+    Description: URL base del API Gateway (apiBaseUrl en config.json del frontend)
     Value: !Sub "https://${RedebanApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
   UserPoolId:
-    Description: Cognito User Pool ID (VITE_COGNITO_USER_POOL_ID)
+    Description: Cognito User Pool ID (cognitoUserPoolId en config.json)
     Value: !Ref AdminUserPool
   UserPoolClientId:
-    Description: Cognito App Client ID (VITE_COGNITO_CLIENT_ID)
+    Description: Cognito App Client ID (cognitoClientId en config.json)
     Value: !Ref AdminUserPoolClient
   WebBucketName:
     Description: Bucket S3 del frontend (destino de 'aws s3 sync dist/')

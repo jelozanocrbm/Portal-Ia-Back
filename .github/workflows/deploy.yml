@@ -1,0 +1,74 @@
+name: Deploy backend
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Necesario para pedir un token OIDC a AWS (no hay Access Keys en ningun lado).
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Validar plantilla
+        run: sam validate --lint --template infra/template.yaml
+      - name: Build
+        run: sam build --template infra/template.yaml
+      - name: Deploy
+        env:
+          STACK_NAME: ${{ vars.STACK_NAME }}
+          RECIPIENT_EMAIL: ${{ vars.RECIPIENT_EMAIL }}
+          SENDER_EMAIL: ${{ vars.SENDER_EMAIL }}
+          ALLOWED_ORIGIN: ${{ vars.ALLOWED_ORIGIN }}
+        run: |
+          OVERRIDES="RecipientEmail=${RECIPIENT_EMAIL} SenderEmail=${SENDER_EMAIL}"
+          # Vacio = CORS limitado al dominio de CloudFront del stack (recomendado)
+          if [ -n "${ALLOWED_ORIGIN:-}" ]; then OVERRIDES="$OVERRIDES AllowedOrigin=${ALLOWED_ORIGIN}"; fi
+          sam deploy \
+            --stack-name "${STACK_NAME:-redeban-gobierno-ia}" \
+            --capabilities CAPABILITY_IAM \
+            --resolve-s3 \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides $OVERRIDES
+
+      - name: Crear el primer administrador (solo si no existe ningun usuario)
+        if: vars.ADMIN_EMAIL != '' && vars.ADMIN_USERNAME != ''
+        env:
+          STACK_NAME: ${{ vars.STACK_NAME || 'redeban-gobierno-ia' }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ADMIN_USERNAME: ${{ vars.ADMIN_USERNAME }}
+          ADMIN_EMAIL: ${{ vars.ADMIN_EMAIL }}
+        run: bash scripts/bootstrap-admin.sh

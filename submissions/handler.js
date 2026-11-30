@@ -1,27 +1,18 @@
-﻿// Lambda: procesamiento de solicitudes (negocio y tecnica).
-// Flujo: validar -> generar PDF -> guardar en S3 -> metadata en DynamoDB -> email SES.
+// Lambda: procesamiento de solicitudes (negocio y tecnica).
+// Flujo: validar -> generar PDF -> guardar archivo -> metadata en base de datos -> email.
+// Almacenamiento, base de datos y correo se resuelven en shared/ (AWS o local segun APP_MODE).
 const { randomUUID } = require("crypto");
-const { DynamoDBClient } = require("@aws-sdk/client-dynamodb");
-const { DynamoDBDocumentClient, PutCommand, QueryCommand, ScanCommand, GetCommand } = require("@aws-sdk/lib-dynamodb");
-const { S3Client, PutObjectCommand, GetObjectCommand } = require("@aws-sdk/client-s3");
-const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
-const { SESClient, SendRawEmailCommand } = require("@aws-sdk/client-ses");
-
 const { ok, created, badRequest, notFound, serverError, parseBody, logInfo, logError } = require("../shared/utils");
 const { REQUIRED_BUSINESS, REQUIRED_TECHNICAL, validateRequired, isValidEmail, validateBusinessExtras } = require("../shared/validation");
 const { resolveRequester, computeRiskTotal } = require("../shared/transform");
 const { buildPdf } = require("../shared/pdf");
 const { requireGroups } = require("../shared/auth");
+const db = require("../shared/db");
+const storage = require("../shared/storage");
+const mailer = require("../shared/mailer");
 
-const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
-const s3 = new S3Client({});
-const ses = new SESClient({});
-
-const TABLE = process.env.DYNAMODB_SUBMISSIONS_TABLE;
-const BUCKET = process.env.S3_SUBMISSIONS_BUCKET;
 const RECIPIENT = process.env.RECIPIENT_EMAIL;
 const SENDER = process.env.SENDER_EMAIL;
-
 
 function buildRawEmail(subject, bodyText, pdfBuffer, filename) {
   const boundary = "COEIA_BOUNDARY_" + randomUUID();
@@ -53,8 +44,10 @@ async function handleSubmission(event, type, requiredFields, title) {
   const payload = parseBody(event);
   const missing = validateRequired(payload, requiredFields);
   if (missing.length) return badRequest(`Faltan campos obligatorios: ${missing.join(", ")}`);
+
   // El correo solo se valida cuando el formulario lo incluye (el de negocio).
   if (payload.email && !isValidEmail(payload.email)) return badRequest("Correo inválido");
+
   if (type === "business") {
     const extras = validateBusinessExtras(payload);
     if (extras.length) return badRequest(extras.join("; "));
@@ -68,18 +61,14 @@ async function handleSubmission(event, type, requiredFields, title) {
   const s3Key = `submissions/${type}/${createdAt.slice(0, 10)}/${submissionId}.pdf`;
 
   const pdf = buildPdf(title, payload);
-  await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: s3Key, Body: pdf, ContentType: "application/pdf" }));
-
-  await ddb.send(new PutCommand({
-    TableName: TABLE,
-    Item: { submissionId, type, createdAt, s3Key, requesterName, email: payload.email || null, status: "Recibida", data: payload }
-  }));
+  await storage.putObject({ key: s3Key, body: pdf, contentType: "application/pdf" });
+  await db.put("submissions", { submissionId, type, createdAt, s3Key, requesterName, email: payload.email || null, status: "Recibida", data: payload });
 
   try {
     const raw = buildRawEmail(`[CoeIA] Nueva solicitud ${type} - ${submissionId}`, `Se recibió una nueva solicitud (${type}).\nRadicado: ${submissionId}\nSolicitante: ${requesterName}`, pdf, `${submissionId}.pdf`);
-    await ses.send(new SendRawEmailCommand({ RawMessage: { Data: raw } }));
+    await mailer.sendRawEmail(raw);
   } catch (e) {
-    logError("ses.sendEmail", e); // no bloquea la respuesta al usuario
+    logError("mailer.sendEmail", e); // no bloquea la respuesta al usuario
   }
 
   logInfo("submission.created", { submissionId, type });
@@ -94,18 +83,14 @@ exports.listSubmissions = async (event) => {
   const denied = requireGroups(event); if (denied) return denied;
   try {
     const qp = event.queryStringParameters || {};
-    const type = qp.type;
     let startKey;
     if (qp.nextToken) {
       try { startKey = JSON.parse(Buffer.from(qp.nextToken, "base64url").toString("utf8")); }
       catch { return badRequest("nextToken inválido"); }
     }
-    const cmd = type
-      ? new QueryCommand({ TableName: TABLE, IndexName: "type-createdAt-index", KeyConditionExpression: "#t = :t", ExpressionAttributeNames: { "#t": "type" }, ExpressionAttributeValues: { ":t": type }, ScanIndexForward: false, Limit: 20, ExclusiveStartKey: startKey })
-      : new ScanCommand({ TableName: TABLE, Limit: 20, ExclusiveStartKey: startKey });
-    const res = await ddb.send(cmd);
-    const items = (res.Items || []).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-    const nextToken = res.LastEvaluatedKey ? Buffer.from(JSON.stringify(res.LastEvaluatedKey)).toString("base64url") : null;
+    const res = await db.page("submissions", { limit: 20, startKey, type: qp.type });
+    const items = res.items.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    const nextToken = res.lastKey ? Buffer.from(JSON.stringify(res.lastKey)).toString("base64url") : null;
     return ok({ items, nextToken, hasMore: !!nextToken });
   } catch (e) { return wrap(e); }
 };
@@ -113,21 +98,18 @@ exports.listSubmissions = async (event) => {
 exports.getSubmission = async (event) => {
   const denied = requireGroups(event); if (denied) return denied;
   try {
-    const id = event.pathParameters?.id;
-    const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: { submissionId: id } }));
-    if (!res.Item) return notFound();
-    return ok(res.Item);
+    const item = await db.get("submissions", event.pathParameters?.id);
+    if (!item) return notFound();
+    return ok(item);
   } catch (e) { return wrap(e); }
 };
 
 exports.getDownloadUrl = async (event) => {
   const denied = requireGroups(event); if (denied) return denied;
   try {
-    const id = event.pathParameters?.id;
-    const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: { submissionId: id } }));
-    if (!res.Item) return notFound();
-    const url = await getSignedUrl(s3, new GetObjectCommand({ Bucket: BUCKET, Key: res.Item.s3Key }), { expiresIn: 900 });
-    return ok({ url });
+    const item = await db.get("submissions", event.pathParameters?.id);
+    if (!item) return notFound();
+    return ok({ url: await storage.getDownloadUrl(item.s3Key) });
   } catch (e) { return wrap(e); }
 };
 

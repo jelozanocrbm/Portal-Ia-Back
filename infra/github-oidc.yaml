@@ -1,0 +1,105 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Se despliega UNA sola vez a mano (CloudShell o consola). Permite que GitHub Actions
+  se autentique en AWS con OIDC: sin Access Keys, sin secretos guardados en GitHub.
+  Crea dos roles: uno para el repo del backend y otro (mas acotado) para el del frontend.
+
+Parameters:
+  GitHubOrg:
+    Type: String
+    Description: Usuario u organizacion dueña de los repositorios (ej. mi-empresa).
+  BackendRepo:
+    Type: String
+    Description: Nombre del repo del backend (ej. Portal-Ia-Back).
+  FrontendRepo:
+    Type: String
+    Description: Nombre del repo del frontend (ej. Portal-Ia-Front).
+  Branch:
+    Type: String
+    Default: main
+    Description: Unica rama que puede desplegar.
+  AppStackName:
+    Type: String
+    Default: redeban-gobierno-ia
+    Description: Nombre del stack de la aplicacion (infra/template.yaml).
+  ExistingOidcProviderArn:
+    Type: String
+    Default: ""
+    Description: Si la cuenta ya tiene el proveedor token.actions.githubusercontent.com, pegue su ARN. Vacio = crearlo.
+  BackendDeployPolicyArn:
+    Type: String
+    Default: arn:aws:iam::aws:policy/AdministratorAccess
+    Description: >
+      Permisos del rol del backend. SAM crea IAM, Lambda, API Gateway, DynamoDB, S3, Cognito y CloudFront,
+      por eso el valor por defecto es amplio. Reemplacelo por una politica propia cuando el equipo de seguridad la defina.
+
+Conditions:
+  CreateProvider: !Equals [!Ref ExistingOidcProviderArn, ""]
+
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  BackendDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: coeia-github-backend-deploy
+      ManagedPolicyArns: [!Ref BackendDeployPolicyArn]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If [CreateProvider, !Ref GitHubOidcProvider, !Ref ExistingOidcProviderArn]
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub "repo:${GitHubOrg}/${BackendRepo}:ref:refs/heads/${Branch}"
+
+  FrontendDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: coeia-github-frontend-deploy
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If [CreateProvider, !Ref GitHubOidcProvider, !Ref ExistingOidcProviderArn]
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub "repo:${GitHubOrg}/${FrontendRepo}:ref:refs/heads/${Branch}"
+      Policies:
+        - PolicyName: publish-spa
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadStackOutputs
+                Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AppStackName}/*"
+              - Sid: WriteWebBucket
+                Effect: Allow
+                Action: [s3:ListBucket, s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource:
+                  - !Sub "arn:aws:s3:::redeban-gobierno-ia-web-${AWS::AccountId}"
+                  - !Sub "arn:aws:s3:::redeban-gobierno-ia-web-${AWS::AccountId}/*"
+              - Sid: InvalidateCache
+                Effect: Allow
+                Action: cloudfront:CreateInvalidation
+                Resource: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/*"
+
+Outputs:
+  BackendDeployRoleArn:
+    Description: Guardar como variable AWS_DEPLOY_ROLE_ARN en el repo del backend
+    Value: !GetAtt BackendDeployRole.Arn
+  FrontendDeployRoleArn:
+    Description: Guardar como variable AWS_DEPLOY_ROLE_ARN en el repo del frontend
+    Value: !GetAtt FrontendDeployRole.Arn
